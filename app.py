@@ -6,6 +6,9 @@ from streamlit_folium import st_folium
 from shapely.geometry import shape, box, mapping
 import geopandas as gpd
 import tempfile, pathlib, io, zipfile, json
+import logging, re, traceback
+
+logger = logging.getLogger(__name__)
 import numpy as np
 import rasterio as rio
 from rasterio.warp import calculate_default_transform, reproject, Resampling
@@ -73,6 +76,7 @@ if local:
     uploads=[st.file_uploader(label,type=['tif','tiff'],key=label) for label in ['Binary floodplain (1 = floodplain)','Initial raw land cover','Final raw land cover']]
 if st.button('Run analysis',type='primary'):
     st.session_state.pop('output',None)
+    stage = 'Validate inputs'
     try:
         if geometry is None or geometry.is_empty or not geometry.is_valid or geometry.geom_type not in ['Polygon','MultiPolygon']: raise ValueError('Select a valid polygon boundary.')
         x,y,X,Y=geometry.bounds
@@ -87,15 +91,34 @@ if st.button('Run analysis',type='primary'):
                     paths=[p/f'input{i}.tif' for i in range(3)]
                     for path,u in zip(paths,uploads): path.write_bytes(u.getvalue())
                 else:
+                    stage = 'Google Earth Engine authentication'
                     sources.initialize(st.secrets)
-                    paths=[sources.floodplain(geometry,p/'fp.tif'),sources.landcover(dataset,first,p,st.secrets,geometry),sources.landcover(dataset,last,p,st.secrets,geometry)]
+                    stage = 'GFPLAIN250 floodplain extraction'
+                    fp = sources.floodplain(geometry,p/'fp.tif')
+                    stage = f'{dataset} land cover retrieval ({first})'
+                    initial = sources.landcover(dataset,first,p,st.secrets,geometry)
+                    stage = f'{dataset} land cover retrieval ({last})'
+                    final = sources.landcover(dataset,last,p,st.secrets,geometry)
+                    paths = [fp, initial, final]
+                stage = 'Raster alignment and change analysis'
                 out=compare(*paths,geometry,dataset,resolution)
                 out['metadata']={'dataset':dataset,'initial_year':first,'final_year':last,'resolution_m':resolution,'source':'uploaded rasters' if local else 'remote','boundary':mapping(geometry)}
                 st.session_state.output=out
     except Exception as e:
-        # Avoid displaying remote URLs or credential details in a public deployment.
-        st.error(f'Analysis failed ({type(e).__name__}). Check boundary, dataset availability, raster inputs and server credentials.')
-        if isinstance(e,ValueError): st.caption(str(e))
+        # Record the failing stage and stack frames without dumping credentials,
+        # request URLs, local variables, or raw exception messages into logs.
+        logger.error("Analysis failed at %s (%s)\n%s", stage, type(e).__name__,
+                     "".join(traceback.format_list(traceback.extract_tb(e.__traceback__))))
+        # Earth Engine errors often contain useful diagnostic text. Redact URLs
+        # and suppress messages mentioning sensitive credential material.
+        detail = re.sub(r'https?://[^\s<>]+', '[URL removed]', str(e))
+        if re.search(r'private.key|token|credential|secret|authorization|password|api.key|bearer', detail, re.I):
+            detail = '[Sensitive diagnostic omitted]'
+        logger.error("Diagnostic: %s", detail[:1500])
+        st.error(f'Analysis failed at: {stage} ({type(e).__name__}).')
+        st.info('Open Manage app to view the diagnostic logs. Do not share credentials.')
+        if stage == 'Validate inputs' and isinstance(e, ValueError):
+            st.caption(detail)
 if 'output' in st.session_state:
     out=st.session_state.output; meta=out['metadata']; st.subheader('3. Results')
     st.caption(f"{meta['dataset']} | {meta['initial_year']} to {meta['final_year']} | {meta['resolution_m']} m grid")
